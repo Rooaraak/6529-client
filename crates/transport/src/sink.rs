@@ -18,6 +18,8 @@ pub struct MemorySink {
     /// Events by lowercase wave, in `(t, eventId)` order.
     pub events: BTreeMap<String, BTreeMap<(u64, EventId), SignedEvent>>,
     pub removed: BTreeSet<ItemRef>,
+    /// Pages to read again for edits: lowercase wave and last serial.
+    pub refresh: BTreeSet<(String, i64)>,
 }
 
 impl MemorySink {
@@ -91,6 +93,33 @@ impl EventSink for MemorySink {
             .get(&wave.to_ascii_lowercase())
             .is_some_and(|m| m.contains_key(&serial))
     }
+
+    fn held_drop(&self, wave: &WaveRef, id: &str) -> Result<Option<DropRecord>, StoreError> {
+        let held = self.legacy.get(&wave.to_ascii_lowercase());
+        Ok(held.and_then(|m| m.values().find(|d| d.id == id).cloned()))
+    }
+
+    fn refresh_points(&self, wave: &WaveRef) -> Result<Vec<i64>, StoreError> {
+        let wave = wave.to_ascii_lowercase();
+        let kept = self.refresh.iter().filter(|(w, _)| *w == wave);
+        Ok(kept.map(|(_, serial)| *serial).collect())
+    }
+
+    fn add_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        self.refresh.insert((wave.to_ascii_lowercase(), serial));
+        Ok(())
+    }
+
+    fn remove_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        self.refresh.remove(&(wave.to_ascii_lowercase(), serial));
+        Ok(())
+    }
+
+    fn count_between(&self, wave: &WaveRef, lo: i64, hi: i64) -> Result<i64, StoreError> {
+        let held = self.legacy.get(&wave.to_ascii_lowercase());
+        let n = held.map_or(0, |m| m.keys().filter(|s| lo < **s && **s <= hi).count());
+        Ok(i64::try_from(n).unwrap_or(i64::MAX))
+    }
 }
 
 /// The core's SQLite store as a sink, with its merge rules (a serial
@@ -115,6 +144,13 @@ impl SyncIndex for StoreSink<'_> {
     }
 }
 
+/// The name under which delivery keeps its refresh points. `LiveSync` on the
+/// same store keeps its own: it also checks for deleted drops before it
+/// forgets one.
+fn own(wave: &str) -> String {
+    format!("delivery:{}", wave.to_ascii_lowercase())
+}
+
 impl EventSink for StoreSink<'_> {
     fn put(&mut self, item: &Envelope) -> Result<bool, StoreError> {
         match item {
@@ -135,5 +171,25 @@ impl EventSink for StoreSink<'_> {
 
     fn holds_legacy_serial(&self, wave: &WaveRef, serial: i64) -> bool {
         self.store.holds_serial(wave, serial).unwrap_or(false)
+    }
+
+    fn held_drop(&self, wave: &WaveRef, id: &str) -> Result<Option<DropRecord>, StoreError> {
+        self.store.get(wave, id)
+    }
+
+    fn refresh_points(&self, wave: &WaveRef) -> Result<Vec<i64>, StoreError> {
+        self.store.refresh_points(&own(wave))
+    }
+
+    fn add_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        self.store.add_refresh_point(&own(wave), serial)
+    }
+
+    fn remove_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        self.store.remove_refresh_point(&own(wave), serial)
+    }
+
+    fn count_between(&self, wave: &WaveRef, lo: i64, hi: i64) -> Result<i64, StoreError> {
+        self.store.count_between(wave, lo, hi)
     }
 }

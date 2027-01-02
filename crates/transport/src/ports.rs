@@ -8,6 +8,7 @@
 //! transport at once with no polling.
 
 use crate::model::*;
+use client_core::api::DropRecord;
 use client_core::store::StoreError;
 use client_events::EventId;
 use client_events::revocation::SignedRevocation;
@@ -91,6 +92,36 @@ pub trait EventSink: SyncIndex {
     fn remove(&mut self, wave: &WaveRef, target: &ItemRef) -> Result<(), StoreError>;
     /// Whether a legacy serial of the wave is held.
     fn holds_legacy_serial(&self, wave: &WaveRef, serial: i64) -> bool;
+
+    // Reading recent pages again for edits. The defaults keep no refresh
+    // point, so the manager reads no page again: a sink implements all of
+    // these methods or none.
+
+    /// The held copy of a legacy drop.
+    fn held_drop(&self, wave: &WaveRef, id: &str) -> Result<Option<DropRecord>, StoreError> {
+        let _ = (wave, id);
+        Ok(None)
+    }
+    /// The serials kept by [`EventSink::add_refresh_point`], ascending.
+    fn refresh_points(&self, wave: &WaveRef) -> Result<Vec<i64>, StoreError> {
+        let _ = wave;
+        Ok(Vec::new())
+    }
+    /// Keeps the serial at which a page to read again ends.
+    fn add_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        let _ = (wave, serial);
+        Ok(())
+    }
+    fn remove_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        let _ = (wave, serial);
+        Ok(())
+    }
+    /// How many legacy drops are held after serial `lo`, up to and including
+    /// `hi`.
+    fn count_between(&self, wave: &WaveRef, lo: i64, hi: i64) -> Result<i64, StoreError> {
+        let _ = (wave, lo, hi);
+        Ok(0)
+    }
 }
 
 /// A group handle for the orderer: 6529.io's group id today.

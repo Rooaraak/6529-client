@@ -302,7 +302,7 @@ impl Store {
     }
 
     /// How many drops are held after serial `lo`, up to and including `hi`.
-    pub(crate) fn count_between(&self, wave_id: &str, lo: i64, hi: i64) -> Result<i64> {
+    pub fn count_between(&self, wave_id: &str, lo: i64, hi: i64) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COUNT(*) FROM drops WHERE wave_id=?1 AND serial_no>?2 AND serial_no<=?3",
             params![wave_id, lo, hi],
@@ -356,7 +356,7 @@ impl Store {
 
     /// Serials at which a catch-up began, ascending. The page that ends at
     /// each has to be read again, because edits do not advance the serial.
-    pub(crate) fn refresh_points(&self, wave_id: &str) -> Result<Vec<i64>> {
+    pub fn refresh_points(&self, wave_id: &str) -> Result<Vec<i64>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT CAST(value AS INTEGER) FROM meta WHERE key=?1 || value ORDER BY 1",
         )?;
@@ -364,7 +364,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    pub(crate) fn add_refresh_point(&mut self, wave_id: &str, serial: i64) -> Result<()> {
+    pub fn add_refresh_point(&mut self, wave_id: &str, serial: i64) -> Result<()> {
         self.conn.execute(
             "INSERT OR IGNORE INTO meta(key, value) VALUES(?1, ?2)",
             [format!("refresh:{wave_id}:{serial}"), serial.to_string()],
@@ -372,7 +372,7 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn remove_refresh_point(&mut self, wave_id: &str, serial: i64) -> Result<()> {
+    pub fn remove_refresh_point(&mut self, wave_id: &str, serial: i64) -> Result<()> {
         self.conn.execute(
             "DELETE FROM meta WHERE key=?1",
             [format!("refresh:{wave_id}:{serial}")],

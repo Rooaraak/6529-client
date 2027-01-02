@@ -10,6 +10,10 @@
 //! - **repairs gaps**: a `Gap` signal, a `Resync` or a resume without replay
 //!   becomes history pages until the store holds what was missed; a request
 //!   that fails is repeated from the same place, with a growing delay;
+//! - **finds missed edits**: an edit keeps its serial, so no catch-up brings
+//!   it. When a source without replay is opened or resynced, the page that
+//!   ends at the last known serial is read again, on its own thread and after
+//!   the new items;
 //! - **keeps the outbox**: a signed event is retried until a source accepts
 //!   it, with the core's retry policy (1 s doubling to 30 s, 5 attempts),
 //!   and a v1 event older than 10 minutes is handed back for re-signing,
@@ -19,11 +23,14 @@
 
 use crate::model::*;
 use crate::ports::{EventSink, RightsSource, Transport};
+use client_core::api::DropRecord;
 use client_core::store::{StoreError, stale_revision};
 use client_events::verify::{Limits, SignedEvent, check_event};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 /// What happened to one signal.
@@ -46,7 +53,8 @@ pub enum Delivery {
         key: DedupeKey,
         source: SourceId,
     },
-    /// An item fetched to close a gap or catch up.
+    /// An item fetched to close a gap or catch up, or an edit found by
+    /// reading a recent page again.
     Repaired {
         key: DedupeKey,
         source: SourceId,
@@ -163,6 +171,57 @@ struct Owed {
     next_at: Instant,
 }
 
+/// Pages kept for another read. Beyond that, one gives way to the next.
+const MAX_REFRESH_POINTS: usize = 8;
+/// While a page is being read, `poll` waits no longer than this at a time.
+const PAGE_CHECK: Duration = Duration::from_millis(50);
+
+/// Pages of one wave to read again for edits, by the serial each ends at.
+/// The store keeps them for the next run. One that cannot be read waits, and
+/// the pages take turns.
+#[derive(Default)]
+struct Refresh {
+    pages: BTreeMap<i64, Turn>,
+    failures: u32,
+    next_at: Option<Instant>,
+}
+
+impl Refresh {
+    fn wait(&mut self) {
+        let delay = (RETRY_BASE_MS << self.failures.min(16)).min(RETRY_MAX_MS);
+        self.failures += 1;
+        self.next_at = Some(Instant::now() + Duration::from_millis(delay));
+    }
+}
+
+#[derive(Default)]
+struct Turn {
+    tries: usize,
+    /// When it was last tried, as counted by `DeliveryManager::turns`.
+    last: u64,
+    /// When it was last kept, counted the same way. An answer to an earlier
+    /// try may lack an edit.
+    since: u64,
+}
+
+/// A page being read again, on its own thread so that a slow answer does
+/// not hold up new items.
+struct PageJob {
+    wave: WaveRef,
+    sub: SubId,
+    account: Option<String>,
+    top: i64,
+    since: u64,
+    reader: JoinHandle<Result<Vec<Envelope>, TransportError>>,
+}
+
+/// Whether a list gave only the first part of a drop with several.
+fn cut_short(d: &DropRecord) -> bool {
+    serde_json::from_str::<serde_json::Value>(&d.json).is_ok_and(|v| {
+        v["parts"].is_null() && v["parts_count"].as_u64().is_some_and(|parts| parts > 1)
+    })
+}
+
 /// The page that starts earlier; `a` when the two cannot be compared.
 fn earlier(a: Keyset, b: Keyset) -> Keyset {
     match (&a, &b) {
@@ -223,6 +282,11 @@ pub struct DeliveryManager<S: EventSink> {
     cursors: BTreeMap<(SourceId, WaveRef), Cursor>,
     /// (source, lowercase wave) -> history still to be fetched.
     owed: BTreeMap<(SourceId, WaveRef), Owed>,
+    /// Lowercase wave -> pages to read again for edits.
+    refresh: BTreeMap<WaveRef, Refresh>,
+    /// Source index -> the page it is reading again.
+    jobs: BTreeMap<usize, PageJob>,
+    turns: u64,
     outbox: Vec<OutboxEntry>,
     /// Failed writes, oldest first.
     unsaved: Vec<Unsaved>,
@@ -270,6 +334,9 @@ impl<S: EventSink> DeliveryManager<S> {
             aliases: HashMap::new(),
             cursors: BTreeMap::new(),
             owed: BTreeMap::new(),
+            refresh: BTreeMap::new(),
+            jobs: BTreeMap::new(),
+            turns: 0,
             outbox: Vec::new(),
             unsaved: Vec::new(),
             unsaved_attempts: 0,
@@ -376,6 +443,7 @@ impl<S: EventSink> DeliveryManager<S> {
                     // open), so items written before the subscription are
                     // not missed.
                     if since.is_none() || !src.caps().replay {
+                        self.expect_edits(i, wave);
                         let (got, failed) = self.catch_up(i, wave);
                         if let Some(e) = failed {
                             return Err(e);
@@ -487,10 +555,19 @@ impl<S: EventSink> DeliveryManager<S> {
     }
 
     /// Handles signals for up to `timeout`, returning what each did. Returns
-    /// after the first batch of signals arrives, or at the timeout.
+    /// after the first batch of signals arrives, or at the timeout, and early
+    /// while a page is being read again for edits.
     pub fn poll(&mut self, timeout: Duration) -> Vec<Delivery> {
         let mut out = self.save_again();
         out.extend(self.maintain());
+        out.extend(self.read_again());
+        let timeout = if !out.is_empty() {
+            Duration::ZERO
+        } else if self.jobs.is_empty() {
+            timeout
+        } else {
+            timeout.min(PAGE_CHECK)
+        };
         let first = match self.rx.recv_timeout(timeout) {
             Ok(t) => t,
             Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return out,
@@ -745,6 +822,7 @@ impl<S: EventSink> DeliveryManager<S> {
                 let Some(wave) = self.subs.get(&(i, sub)).cloned() else {
                     return Vec::new();
                 };
+                self.expect_edits(i, &wave);
                 self.resync(i, &wave)
             }
             Signal::Deleted { wave, target } => {
@@ -804,6 +882,221 @@ impl<S: EventSink> DeliveryManager<S> {
                 (out, None)
             }
         }
+    }
+
+    /// Whether edits have to be looked for: a replaying source sends them.
+    fn pages_back(&self, i: usize) -> bool {
+        let caps = self.sources[i].caps();
+        caps.history && !caps.replay
+    }
+
+    /// Edits do not advance the serial, so a catch-up cannot find them.
+    /// Keeps where the next catch-up begins, before it moves that.
+    /// This does not shorten the wait after a failed page.
+    fn expect_edits(&mut self, i: usize, wave: &str) {
+        if !self.pages_back(i) {
+            return;
+        }
+        let slot = (self.sources[i].id(), wave.to_ascii_lowercase());
+        let owed = self.owed.get(&slot).map(|o| &o.page);
+        let top = match (owed, self.resume_point(i, wave)) {
+            // Live items may be held beyond what is still owed.
+            (Some(Keyset::After(Position::Serial(s))), _) => *s,
+            (_, Some(Position::Serial(s))) => s,
+            _ => return,
+        };
+        let wave = wave.to_string();
+        let kept = self
+            .sink
+            .add_refresh_point(&wave, top)
+            .and_then(|()| self.sink.refresh_points(&wave))
+            // The store cannot keep it, but this run can.
+            .unwrap_or_else(|_| vec![top]);
+        if kept.is_empty() {
+            return;
+        }
+        let slot = wave.to_ascii_lowercase();
+        let pages = &mut self.refresh.entry(slot).or_default().pages;
+        for top in kept {
+            pages.entry(top).or_default();
+        }
+        self.turns += 1;
+        if let Some(turn) = pages.get_mut(&top) {
+            turn.since = self.turns;
+        }
+        // The next page covers most of the one with the fewest drops between.
+        while pages.len() > MAX_REFRESH_POINTS {
+            let tops: Vec<i64> = pages.keys().copied().collect();
+            let between = |w: &&[i64]| {
+                self.sink
+                    .count_between(&wave, w[0], w[1])
+                    .unwrap_or(i64::MAX)
+            };
+            let covered = tops
+                .windows(2)
+                .min_by_key(between)
+                .map_or(tops[0], |w| w[0]);
+            pages.remove(&covered);
+            // If this fails, a later run reads the page once more.
+            let _ = self.sink.remove_refresh_point(&wave, covered);
+        }
+    }
+
+    /// Takes the pages that have arrived and asks for the next ones.
+    fn read_again(&mut self) -> Vec<Delivery> {
+        let arrived: Vec<usize> = self
+            .jobs
+            .iter()
+            .filter(|(_, job)| job.reader.is_finished())
+            .map(|(i, _)| *i)
+            .collect();
+        let mut out = Vec::new();
+        for i in arrived {
+            if let Some(job) = self.jobs.remove(&i) {
+                self.take_page(i, job, &mut out);
+            }
+        }
+        let waves: Vec<WaveRef> = self.refresh.keys().cloned().collect();
+        for wave in waves {
+            self.ask_for_page(&wave);
+        }
+        out
+    }
+
+    /// Asks the next source for the page whose turn it is, one at a time.
+    fn ask_for_page(&mut self, slot: &str) {
+        let Some(refresh) = self.refresh.get(slot) else {
+            return;
+        };
+        let reading = |job: &PageJob| job.wave.eq_ignore_ascii_case(slot);
+        if refresh.next_at.is_some_and(|t| t > Instant::now()) || self.jobs.values().any(reading) {
+            return;
+        }
+        // Those not tried yet, newest first, then the one tried longest ago.
+        let next = refresh
+            .pages
+            .iter()
+            .min_by_key(|(top, turn)| (turn.last, Reverse(**top)));
+        let Some((top, tries)) = next.map(|(top, turn)| (*top, turn.tries)) else {
+            return;
+        };
+        // New items first: not from a source that still owes some.
+        let mut free: Vec<(usize, SubId, WaveRef)> = self
+            .subs
+            .iter()
+            .filter(|((i, _), w)| {
+                let owed = (self.sources[*i].id(), slot.to_string());
+                w.eq_ignore_ascii_case(slot)
+                    && self.open(*i)
+                    && self.pages_back(*i)
+                    && !self.jobs.contains_key(i)
+                    && !self.owed.contains_key(&owed)
+            })
+            .map(|((i, sub), w)| (*i, *sub, w.clone()))
+            .collect();
+        if free.is_empty() {
+            return;
+        }
+        free.sort();
+        let (i, sub, wave) = free.swap_remove(tries % free.len());
+        let src = self.sources[i].clone();
+        let account = src.posting_account();
+        let of = wave.clone();
+        let reader = std::thread::Builder::new().spawn(move || {
+            let page = Keyset::Before(Position::Serial(top.saturating_add(1)));
+            src.history(&of, page, 200).map(|p| p.items)
+        });
+        let Some(refresh) = self.refresh.get_mut(slot) else {
+            return;
+        };
+        let Ok(reader) = reader else {
+            refresh.wait();
+            return;
+        };
+        let Some(turn) = refresh.pages.get_mut(&top) else {
+            return;
+        };
+        self.turns += 1;
+        turn.tries += 1;
+        turn.last = self.turns;
+        let job = PageJob {
+            wave,
+            sub,
+            account,
+            top,
+            since: turn.since,
+            reader,
+        };
+        self.jobs.insert(i, job);
+    }
+
+    /// Stores the edits in a page that was read again. The page is kept
+    /// until all of them are saved and no later outage needs it.
+    fn take_page(&mut self, i: usize, job: PageJob, out: &mut Vec<Delivery>) {
+        // An answer to an ended subscription or to another account is not
+        // used.
+        if !self.subs.contains_key(&(i, job.sub))
+            || self.sources[i].posting_account() != job.account
+        {
+            return;
+        }
+        let source = self.sources[i].id();
+        let page = job.reader.join();
+        let mut saved = matches!(page, Ok(Ok(_)));
+        for item in page.into_iter().flatten().flatten() {
+            if let Envelope::Legacy(d) = item {
+                saved &= self.revise(d, &source, out);
+            }
+        }
+        let slot = job.wave.to_ascii_lowercase();
+        let Some(refresh) = self.refresh.get_mut(&slot) else {
+            return;
+        };
+        let Some(turn) = refresh.pages.get_mut(&job.top) else {
+            return;
+        };
+        if !saved {
+            refresh.wait();
+            return;
+        }
+        if turn.since != job.since {
+            return;
+        }
+        refresh.pages.remove(&job.top);
+        if refresh.pages.is_empty() {
+            self.refresh.remove(&slot);
+        }
+        // If this fails, a later run reads the page once more.
+        let _ = self.sink.remove_refresh_point(&job.wave, job.top);
+    }
+
+    /// Stores a drop of a page that was read again if it is a newer revision
+    /// than the held one. False if it still has to be saved.
+    fn revise(&mut self, d: Box<DropRecord>, source: &SourceId, out: &mut Vec<Delivery>) -> bool {
+        // A copy that waits to be saved comes first.
+        let waits = |u: &Unsaved| matches!(u, Unsaved::Item { item: Envelope::Legacy(k), .. } if k.id == d.id);
+        if self.unsaved.iter().any(waits) {
+            return false;
+        }
+        let Ok(held) = self.sink.held_drop(&d.wave_id, &d.id) else {
+            return false;
+        };
+        // Deleted or never held: a sink need not know which, so leave it.
+        let Some(held) = held else {
+            return true;
+        };
+        // One revision comes in several forms, so nothing else is compared.
+        if d.updated_at == held.updated_at || stale_revision(d.updated_at, held.updated_at) {
+            return true;
+        }
+        // The held copy is older, but it has all parts.
+        if cut_short(&d) {
+            return true;
+        }
+        let told = self.store(Envelope::Legacy(d), source, None);
+        let saved = !matches!(told, Some(Delivery::Unsaved { .. }));
+        out.extend(told);
+        saved
     }
 
     /// Records a failed request, unless the source has no such history.

@@ -451,7 +451,8 @@ fn a_failed_first_catch_up_is_repeated() {
 struct FailingSink<S = MemorySink> {
     inner: S,
     fail: usize,
-    /// Drops with one of these contents fail as long as they are listed.
+    /// Drops with one of these contents fail as long as they are listed, and
+    /// refresh points for "points".
     refuse: Vec<&'static str>,
 }
 
@@ -487,6 +488,24 @@ impl<S: EventSink> EventSink for FailingSink<S> {
     fn remove(&mut self, wave: &WaveRef, target: &ItemRef) -> Result<(), StoreError> {
         self.write()?;
         self.inner.remove(wave, target)
+    }
+    fn held_drop(&self, wave: &WaveRef, id: &str) -> Result<Option<DropRecord>, StoreError> {
+        self.inner.held_drop(wave, id)
+    }
+    fn refresh_points(&self, wave: &WaveRef) -> Result<Vec<i64>, StoreError> {
+        self.inner.refresh_points(wave)
+    }
+    fn add_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        if self.refuse.contains(&"points") {
+            return Err(StoreError("disk full".into()));
+        }
+        self.inner.add_refresh_point(wave, serial)
+    }
+    fn remove_refresh_point(&mut self, wave: &WaveRef, serial: i64) -> Result<(), StoreError> {
+        self.inner.remove_refresh_point(wave, serial)
+    }
+    fn count_between(&self, wave: &WaveRef, lo: i64, hi: i64) -> Result<i64, StoreError> {
+        self.inner.count_between(wave, lo, hi)
     }
     fn holds_legacy_serial(&self, wave: &WaveRef, serial: i64) -> bool {
         self.inner.holds_legacy_serial(wave, serial)
@@ -718,6 +737,8 @@ fn a_newer_write_waits(
         },
     );
     m.follow(WAVE).unwrap();
+    // The page that is read again on opening still has revision 1.
+    poll_to(&mut m, |_| h.older_pages() > 0);
     let (started_tx, started) = std::sync::mpsc::channel();
     let (release, release_rx) = std::sync::mpsc::channel();
     let b = {
@@ -874,8 +895,15 @@ fn a_deletion_ends_a_waiting_edit_and_outlives_an_older_answer() {
 /// Tells that a call has begun, then holds it until it is released.
 type Gate = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
+/// Called for each page of drops, after the server has read its copy, with
+/// the request and how many older pages were asked for so far. May block.
+type OnPage = Arc<dyn Fn(ApiPage, usize) -> Option<ApiError> + Send + Sync>;
+
 #[derive(Default)]
 struct Server {
+    on_page: Option<OnPage>,
+    older_pages: usize,
+    account: Option<String>,
     /// The sockets fail until they get another token.
     refused: bool,
     /// The next frame read from a socket is held before the adapter gets it.
@@ -899,7 +927,8 @@ impl Server {
         self.serial += 3;
         let prev = self.drops.last().map(|d| d.serial_no);
         let json = serde_json::json!({"id": format!("d{}", self.serial), "serial_no": self.serial,
-            "created_at": now_ms(), "wave": {"id": WAVE}, "parts": [{"content": content}]});
+            "created_at": now_ms(), "updated_at": null, "wave": {"id": WAVE},
+            "parts": [{"content": content}]});
         let d = DropRecord::from_api(WAVE, &json).unwrap();
         self.drops.push(d.clone());
         for s in &self.sockets {
@@ -913,34 +942,56 @@ impl Server {
     }
 }
 
+/// A drop as 6529.io lists it: flat, with the first part only, and
+/// `updated_at` only after an edit. Frames and lookups by ID have all parts
+/// and always name `updated_at`.
+fn listed(d: &DropRecord) -> DropRecord {
+    let full: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+    let mut json = serde_json::json!({"id": d.id, "serial_no": d.serial_no,
+        "created_at": d.created_at, "wave": {"id": d.wave_id},
+        "content": full["parts"][0]["content"],
+        "parts_count": full["parts"].as_array().unwrap().len()});
+    if let Some(at) = d.updated_at {
+        json["updated_at"] = at.into();
+    }
+    DropRecord::from_api(WAVE, &json).unwrap()
+}
+
 #[derive(Clone, Default)]
 struct FakeApi(Arc<Mutex<Server>>);
 
 impl Api for FakeApi {
     fn wave_drops(&self, _: &str, page: ApiPage) -> Result<Vec<DropRecord>, ApiError> {
-        let s = self.0.lock().unwrap();
-        let mut v: Vec<DropRecord> = match page {
-            ApiPage::Newest { limit } => {
-                s.drops.iter().rev().take(limit as usize).cloned().collect()
-            }
+        let mut s = self.0.lock().unwrap();
+        s.older_pages += usize::from(matches!(page, ApiPage::Older { .. }));
+        let asked = s.older_pages;
+        let v: Vec<&DropRecord> = match page {
+            ApiPage::Newest { limit } => s.drops.iter().rev().take(limit as usize).collect(),
             ApiPage::Older { serial, limit } => s
                 .drops
                 .iter()
                 .rev()
                 .filter(|d| d.serial_no < serial)
                 .take(limit as usize)
-                .cloned()
                 .collect(),
             ApiPage::Newer { serial, limit } => s
                 .drops
                 .iter()
                 .filter(|d| d.serial_no > serial)
                 .take(limit as usize)
-                .cloned()
                 .collect(),
         };
+        let mut v: Vec<DropRecord> = v.into_iter().map(listed).collect();
         v.sort_by_key(|d| d.serial_no);
-        Ok(v)
+        let on_page = s.on_page.clone();
+        drop(s);
+        match on_page.and_then(|f| f(page, asked)) {
+            Some(e) => Err(e),
+            None => Ok(v),
+        }
+    }
+    fn posting_account(&self) -> Option<String> {
+        self.0.lock().unwrap().account.clone()
     }
     fn create_drop(&self, _: &serde_json::Value) -> Result<DropRecord, ApiError> {
         unreachable!()
@@ -1912,4 +1963,711 @@ fn a_failed_reference_fetch_is_caught_up() {
         let _ = m.poll(Duration::from_millis(50));
     }
     assert_eq!(m.sink.legacy_count(WAVE), 1);
+}
+
+// ------------------------------------------------- edits missed while away
+
+type OnStore<'a> = DeliveryManager<client_transport::sink::StoreSink<'a>>;
+
+/// A manager on the first `n` sources that has just opened the Wave.
+fn opened<'a>(
+    h: &LegacyHarness,
+    n: usize,
+    store: &'a mut client_core::store::Store,
+) -> OnStore<'a> {
+    let mut m = DeliveryManager::new(
+        h.sources().into_iter().take(n).collect(),
+        None,
+        client_transport::sink::StoreSink { store },
+    );
+    let _ = m.follow(WAVE);
+    m
+}
+
+fn poll_during<S: EventSink>(m: &mut DeliveryManager<S>, d: Duration) -> Vec<Delivery> {
+    let end = Instant::now() + d;
+    let mut out = Vec::new();
+    while Instant::now() < end {
+        out.extend(m.poll(Duration::from_millis(10)));
+    }
+    out
+}
+
+/// Far more than any test needs, for slow machines.
+const LONG: Duration = Duration::from_secs(60);
+
+/// Polls until `done`.
+fn poll_to<S: EventSink>(
+    m: &mut DeliveryManager<S>,
+    done: impl Fn(&DeliveryManager<S>) -> bool,
+) -> Vec<Delivery> {
+    let end = Instant::now() + LONG;
+    let mut out = Vec::new();
+    while !done(m) {
+        assert!(Instant::now() < end, "{out:?}");
+        out.extend(m.poll(Duration::from_millis(10)));
+    }
+    out
+}
+
+/// Whether the store holds this text of a drop.
+fn holds(id: &str, text: &str) -> impl Fn(&OnStore<'_>) -> bool {
+    move |m: &OnStore<'_>| {
+        let held = m.sink.store.get(WAVE, id).unwrap();
+        held.is_some_and(|d| d.content == text)
+    }
+}
+
+/// Whether nothing is left to read again.
+fn settled(m: &OnStore<'_>) -> bool {
+    let own = format!("delivery:{WAVE}");
+    m.sink.store.refresh_points(&own).unwrap().is_empty()
+}
+
+/// Items and edits, not the end of a catch-up.
+fn news(d: &Delivery) -> bool {
+    !matches!(d, Delivery::Resynced { .. })
+}
+
+impl LegacyHarness {
+    fn server(&self) -> std::sync::MutexGuard<'_, Server> {
+        self.api.0.lock().unwrap()
+    }
+    /// `n` drops that no frame announces.
+    fn create_unseen(&self, n: usize) -> Vec<DropRecord> {
+        let mut s = self.server();
+        let sockets = std::mem::take(&mut s.sockets);
+        let made = (0..n).map(|i| s.create(&format!("unseen {i}"))).collect();
+        s.sockets = sockets;
+        made
+    }
+    /// A drop with two parts. A frame brings both.
+    fn create_long(&self) -> DropRecord {
+        let d = self.create_unseen(1).remove(0);
+        let mut json: serde_json::Value = serde_json::from_str(&d.json).unwrap();
+        json["parts"] = serde_json::json!([{"content": "one"}, {"content": "end"}]);
+        let d = DropRecord::from_api(WAVE, &json).unwrap();
+        *self.server().drops.last_mut().unwrap() = d.clone();
+        self.frame(0, &d);
+        d
+    }
+    /// The next revision of a drop, which no frame announces.
+    fn edit_unseen(&self, id: &str, content: &str) -> DropRecord {
+        let mut s = self.server();
+        let d = s.drops.iter_mut().find(|d| d.id == id).unwrap();
+        *d = edited(d, content, Some(d.updated_at.unwrap_or(d.created_at) + 1));
+        d.clone()
+    }
+    fn send(&self, i: usize, e: Inbound) {
+        self.server().sockets[i].lock().unwrap().push_back(e);
+    }
+    fn frame(&self, i: usize, d: &DropRecord) {
+        self.send(
+            i,
+            Inbound::Drop {
+                wave_id: WAVE.into(),
+                drop: Box::new(d.clone()),
+                prev_serial: None,
+            },
+        );
+    }
+    /// Every older page is answered by `f`, which gets its number.
+    fn on_older(&self, f: impl Fn(usize) -> Option<ApiError> + Send + Sync + 'static) {
+        self.server().on_page = Some(Arc::new(move |page, n| match page {
+            ApiPage::Older { .. } => f(n),
+            _ => None,
+        }));
+    }
+    fn older_pages(&self) -> usize {
+        self.server().older_pages
+    }
+}
+
+fn offline() -> ApiError {
+    ApiError::Network("offline".into())
+}
+
+/// How the client comes back.
+#[derive(Clone, Copy, Debug)]
+enum Back {
+    Reconnected,
+    Restarted,
+}
+
+const BACK: [Back; 2] = [Back::Reconnected, Back::Restarted];
+
+/// Stores one drop, misses what `away` does and comes back. `then` gets the
+/// manager and the drop.
+fn away(
+    back: Back,
+    sources: usize,
+    away: impl FnOnce(&LegacyHarness, &DropRecord),
+    then: impl FnOnce(&LegacyHarness, &mut OnStore<'_>, &DropRecord),
+) {
+    let h = LegacyHarness::new();
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    // Opened while empty, so there is no page to read again yet.
+    let mut m = opened(&h, sources, &mut store);
+    let d = h.server().create("one");
+    let key = DedupeKey::of_drop(&d);
+    poll_to(&mut m, |m| m.coverage(&key).0 == sources);
+    match back {
+        Back::Reconnected => {
+            away(&h, &d);
+            for i in 0..sources {
+                h.send(i, Inbound::Reconnected);
+            }
+            then(&h, &mut m, &d);
+        }
+        Back::Restarted => {
+            drop(m);
+            away(&h, &d);
+            then(&h, &mut opened(&h, sources, &mut store), &d);
+        }
+    }
+}
+
+#[test]
+fn an_edit_made_while_away_arrives() {
+    for (back, later) in BACK.iter().flat_map(|b| [(*b, 0), (*b, 205)]) {
+        away(
+            back,
+            1,
+            |h, d| {
+                h.edit_unseen(&d.id, "two");
+                h.create_unseen(later);
+            },
+            |h, m, d| {
+                let mut out = poll_to(m, holds(&d.id, "two"));
+                assert_eq!(m.sink.store.count(WAVE).unwrap(), 1 + later as i64);
+                out.extend(poll_during(m, Duration::from_millis(1500)));
+                let edit = DedupeKey::of_drop(&h.server().drops[0]);
+                let told =
+                    |d: &Delivery| matches!(d, Delivery::Repaired { key, .. } if *key == edit);
+                assert_eq!(count(&out, told), 1, "{out:?}");
+                assert_eq!(h.older_pages(), 1);
+            },
+        );
+    }
+}
+
+/// An older page that fails, or that takes longer than the test waits.
+#[test]
+fn new_drops_do_not_wait_for_an_older_page() {
+    let faults: [fn(usize) -> Option<ApiError>; 2] = [
+        |_| Some(offline()),
+        |_| {
+            std::thread::sleep(3 * LONG);
+            None
+        },
+    ];
+    for (fault, back) in faults.iter().flat_map(|f| BACK.map(|b| (*f, b))) {
+        for sources in [1, 2] {
+            away(
+                back,
+                sources,
+                |h, _| {
+                    h.on_older(fault);
+                    h.create_unseen(205);
+                },
+                |h, m, _| {
+                    poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == 206);
+                    poll_to(m, |_| h.older_pages() > 0);
+                    // Nor does a drop that is sent while the page is read.
+                    h.server().create("live");
+                    poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == 207);
+                },
+            );
+        }
+    }
+}
+
+/// Two sources that both take long are not asked in turn for ever. Each may
+/// report an outage, so the page may be read twice.
+#[test]
+fn a_slow_older_page_is_not_asked_for_again_and_again() {
+    away(
+        Back::Reconnected,
+        2,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.on_older(|_| {
+                std::thread::sleep(Duration::from_secs(6));
+                None
+            });
+        },
+        |h, m, d| {
+            poll_to(m, |m| holds(&d.id, "two")(m) && settled(m));
+            assert!(h.older_pages() <= 2);
+        },
+    );
+}
+
+/// A page is stored when it arrives, however long `poll` may wait.
+#[test]
+fn a_long_poll_does_not_hold_up_an_older_page() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+        },
+        |_, m, d| {
+            let start = Instant::now();
+            while !holds(&d.id, "two")(m) {
+                assert!(start.elapsed() < LONG, "the edit did not arrive");
+                m.poll(LONG);
+            }
+            assert!(start.elapsed() < LONG / 2);
+        },
+    );
+}
+
+/// Lists, frames and lookups give the same revision in different forms.
+#[test]
+fn unchanged_drops_are_not_reported_again() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.create_unseen(3);
+            let edit = h.edit_unseen(&d.id, "two");
+            h.frame(0, &edit);
+        },
+        |h, m, d| {
+            // One drop was stored from a frame with an edit, one from a
+            // lookup and two from a list.
+            poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == 4 && settled(m));
+            assert!(holds(&d.id, "two")(m));
+            let id = h.server().drops[1].id.clone();
+            push_ref(h, &id);
+            deliveries_until(m, |d| matches!(d, Delivery::Updated { .. }));
+            let asked = h.older_pages();
+            let copies = |m: &OnStore<'_>| m.sink.store.page(WAVE, None, 9).unwrap();
+            let (before, stats) = (copies(m), m.stats);
+            h.send(0, Inbound::Reconnected);
+            let mut out = poll_to(m, |m| h.older_pages() > asked && settled(m));
+            out.extend(poll_during(m, Duration::from_millis(1500)));
+            assert_eq!(h.older_pages(), asked + 1);
+            assert_eq!(count(&out, news), 0, "{out:?}");
+            assert_eq!(copies(m), before);
+            assert_eq!(m.stats.duplicates, stats.duplicates);
+        },
+    );
+}
+
+/// The page is read, then `meanwhile` happens, then the page arrives.
+fn while_a_page_is_read(
+    meanwhile: impl FnOnce(&LegacyHarness, &mut OnStore<'_>, &DropRecord),
+    then: impl FnOnce(&LegacyHarness, &mut OnStore<'_>, &DropRecord),
+) {
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.on_older(move |n| {
+                if n == 1 {
+                    let _ = held.lock().unwrap().recv_timeout(LONG);
+                }
+                None
+            });
+        },
+        |h, m, d| {
+            poll_to(m, |_| h.older_pages() == 1);
+            meanwhile(h, m, d);
+            release.send(()).unwrap();
+            then(h, m, d);
+        },
+    );
+}
+
+#[test]
+fn an_older_page_does_not_replace_a_newer_edit() {
+    while_a_page_is_read(
+        |h, m, d| {
+            h.frame(0, &h.edit_unseen(&d.id, "three"));
+            poll_to(m, holds(&d.id, "three"));
+        },
+        |h, m, d| {
+            let out = poll_to(m, settled);
+            assert!(holds(&d.id, "three")(m));
+            assert_eq!(count(&out, news), 0, "{out:?}");
+            assert_eq!(h.older_pages(), 1);
+        },
+    );
+}
+
+#[test]
+fn an_older_page_does_not_bring_back_a_deleted_drop() {
+    while_a_page_is_read(
+        |h, m, d| {
+            h.server().drops.clear();
+            h.send(
+                0,
+                Inbound::Deleted {
+                    wave_id: WAVE.into(),
+                    drop_id: d.id.clone(),
+                },
+            );
+            poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == 0);
+        },
+        |h, m, _| {
+            let out = poll_to(m, settled);
+            assert_eq!(m.sink.store.count(WAVE).unwrap(), 0);
+            assert_eq!(count(&out, news), 0, "{out:?}");
+            assert_eq!(h.older_pages(), 1);
+        },
+    );
+}
+
+/// The connection drops again while the page is read, and no new drop moves
+/// the known range.
+#[test]
+fn an_edit_missed_while_an_older_page_is_read_arrives() {
+    while_a_page_is_read(
+        |h, m, d| {
+            h.edit_unseen(&d.id, "three");
+            let resyncs = m.stats.resyncs;
+            h.send(0, Inbound::Reconnected);
+            poll_to(m, |m| m.stats.resyncs > resyncs);
+        },
+        |h, m, d| {
+            poll_to(m, holds(&d.id, "three"));
+            assert_eq!(h.older_pages(), 2);
+        },
+    );
+}
+
+/// The answer to an ended subscription is not used. The page is read again.
+#[test]
+fn an_older_page_is_not_used_after_an_unfollow() {
+    while_a_page_is_read(
+        |_, m, _| m.unfollow(WAVE),
+        |h, m, d| {
+            let out = poll_during(m, Duration::from_millis(500));
+            assert_eq!(count(&out, news), 0, "{out:?}");
+            assert!(holds(&d.id, "one")(m));
+            m.follow(WAVE).unwrap();
+            poll_to(m, holds(&d.id, "two"));
+            assert_eq!(h.older_pages(), 2);
+        },
+    );
+}
+
+#[test]
+fn an_older_page_is_not_used_for_another_account() {
+    while_a_page_is_read(
+        |h, _, d| {
+            h.server().account = Some("bob".into());
+            // Bob sees something else.
+            h.edit_unseen(&d.id, "for bob");
+        },
+        |h, m, d| {
+            let out = poll_to(m, holds(&d.id, "for bob"));
+            assert_eq!(count(&out, news), 1, "{out:?}");
+            assert_eq!(h.older_pages(), 2);
+        },
+    );
+}
+
+/// More failures than any limit, over as many runs on a store that is closed
+/// and opened again. New drops have moved the known range long ago.
+#[test]
+fn an_older_page_outlives_many_failed_runs() {
+    let dir = std::env::temp_dir().join(format!("client-transport-{}", std::process::id()));
+    let path = dir.join("store.db");
+    let open = || client_core::store::Store::open(&path).unwrap();
+    let h = LegacyHarness::new();
+    let d = h.server().create("one");
+    open().merge(WAVE, std::slice::from_ref(&d)).unwrap();
+    h.edit_unseen(&d.id, "two");
+    h.create_unseen(205);
+    let failed = Arc::new(AtomicU64::new(0));
+    let (n, end) = (failed.clone(), d.serial_no + 1);
+    h.server().on_page = Some(Arc::new(move |page, _| match page {
+        ApiPage::Older { serial, .. } if serial == end => {
+            n.fetch_add(1, Ordering::Relaxed);
+            Some(ApiError::Decode("unreadable".into()))
+        }
+        _ => None,
+    }));
+    for run in 1..=12 {
+        let mut store = open();
+        let mut m = opened(&h, 1, &mut store);
+        poll_to(&mut m, |_| failed.load(Ordering::Relaxed) >= run);
+        assert!(holds(&d.id, "one")(&m));
+    }
+    h.server().on_page = None;
+    let mut store = open();
+    poll_to(&mut opened(&h, 1, &mut store), holds(&d.id, "two"));
+    drop(store);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Failed pages do not hold up others, and the signals of an unsteady
+/// connection do not shorten the wait.
+#[test]
+fn older_pages_take_turns_and_wait_after_a_failure() {
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let log = asked.clone();
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            // Only the page that was asked for first can be read, and only
+            // after the two others.
+            h.server().on_page = Some(Arc::new(move |page, _| {
+                let ApiPage::Older { serial, .. } = page else {
+                    return None;
+                };
+                let mut log = log.lock().unwrap();
+                log.push((serial, Instant::now()));
+                let pages: std::collections::BTreeSet<i64> = log.iter().map(|a| a.0).collect();
+                let again = pages.len() == 3 && log[0].0 == serial;
+                (!again).then(|| ApiError::Decode("unreadable".into()))
+            }));
+        },
+        |h, m, d| {
+            poll_to(m, |_| h.older_pages() == 1);
+            for n in [2, 3] {
+                h.create_unseen(1);
+                h.send(0, Inbound::Reconnected);
+                poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == n);
+            }
+            let end = Instant::now() + LONG;
+            while !holds(&d.id, "two")(m) {
+                assert!(Instant::now() < end, "{asked:?}");
+                h.send(0, Inbound::Reconnected);
+                poll_during(m, Duration::from_millis(50));
+            }
+            let asked = asked.lock().unwrap();
+            for (i, seconds) in [1, 2, 4].into_iter().enumerate() {
+                let waited = asked[i + 1].1 - asked[i].1;
+                assert!(waited >= Duration::from_secs(seconds), "{asked:?}");
+            }
+        },
+    );
+}
+
+/// New drops cannot be fetched, but live ones still arrive. However often the
+/// connection drops meanwhile, the page before the missing drops is kept.
+#[test]
+fn an_older_page_outlives_live_drops_beyond_a_gap() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.create_unseen(205);
+            h.server().on_page = Some(Arc::new(|page, _| match page {
+                ApiPage::Newer { .. } => Some(offline()),
+                _ => None,
+            }));
+        },
+        |h, m, d| {
+            for n in 1..=12 {
+                h.server().create("live");
+                poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == 1 + n);
+                h.send(0, Inbound::Reconnected);
+            }
+            h.server().on_page = None;
+            h.send(0, Inbound::Reconnected);
+            poll_to(m, holds(&d.id, "two"));
+            assert_eq!(m.sink.store.count(WAVE).unwrap(), 218);
+        },
+    );
+}
+
+/// At most eight pages are kept. The one that goes is the one whose drops
+/// are most likely in the next.
+#[test]
+fn eight_older_pages_are_kept() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.on_older(|_| Some(offline()));
+        },
+        |h, m, d| {
+            // More than a page, then one drop at a time.
+            for later in [205, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] {
+                h.create_unseen(later);
+                // Other Waves take many serials, which says nothing.
+                h.server().serial += 10_000;
+                h.send(0, Inbound::Reconnected);
+                let n = h.server().drops.len() as i64;
+                poll_to(m, |m| m.sink.store.count(WAVE).unwrap() == n);
+            }
+            let own = format!("delivery:{WAVE}");
+            assert_eq!(m.sink.store.refresh_points(&own).unwrap().len(), 8);
+            h.server().on_page = None;
+            poll_to(m, holds(&d.id, "two"));
+        },
+    );
+}
+
+#[test]
+fn another_source_is_asked_for_an_older_page_after_a_failure() {
+    away(
+        Back::Reconnected,
+        2,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.on_older(|n| (n == 1).then(offline));
+        },
+        |h, m, d| {
+            let out = poll_to(m, holds(&d.id, "two"));
+            let b = "legacy:fake-1";
+            let from_b =
+                |d: &Delivery| matches!(d, Delivery::Repaired { source, .. } if source == b);
+            assert_eq!(count(&out, from_b), 1, "{out:?}");
+            assert_eq!(h.older_pages(), 2);
+        },
+    );
+}
+
+/// A relay sends edits by itself and has no pages by serial.
+#[test]
+fn a_relay_is_not_asked_for_an_older_page() {
+    let h = LegacyHarness::new();
+    let d = h.server().create("one");
+    let relay = Arc::new(MockRelay::new("relay"));
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    store.merge(WAVE, std::slice::from_ref(&d)).unwrap();
+    h.edit_unseen(&d.id, "two");
+    let mut m = DeliveryManager::new(
+        vec![relay.clone(), h.adapters[0].clone() as Arc<dyn Transport>],
+        None,
+        client_transport::sink::StoreSink { store: &mut store },
+    );
+    m.follow(WAVE).unwrap();
+    relay.fail_next_history(1);
+    poll_to(&mut m, holds(&d.id, "two"));
+    let not_asked_yet = relay.history(&WAVE.to_string(), Keyset::Latest, 1);
+    assert!(not_asked_yet.is_err());
+}
+
+/// The edit is found but cannot be saved at first, nor in one case the page
+/// to read.
+#[test]
+fn an_edit_from_an_older_page_is_saved_later() {
+    saved_later(vec!["two"]);
+    saved_later(vec!["two", "points"]);
+}
+
+fn saved_later(refuse: Vec<&'static str>) {
+    let h = LegacyHarness::new();
+    let mut store = client_core::store::Store::open_in_memory().unwrap();
+    let d = h.server().create("one");
+    store.merge(WAVE, std::slice::from_ref(&d)).unwrap();
+    let two = h.edit_unseen(&d.id, "two");
+    let mut m = DeliveryManager::new(
+        vec![h.adapters[0].clone() as Arc<dyn Transport>],
+        None,
+        FailingSink {
+            inner: client_transport::sink::StoreSink { store: &mut store },
+            fail: 0,
+            refuse,
+        },
+    );
+    m.follow(WAVE).unwrap();
+    let mut out = poll_to(&mut m, |_| h.older_pages() > 1);
+    m.sink.refuse.clear();
+    out.extend(poll_to(&mut m, |m| stored(m, &d).as_deref() == Some("two")));
+    out.extend(poll_during(&mut m, Duration::from_millis(500)));
+    let failed = |d: &Delivery| matches!(d, Delivery::Unsaved { .. });
+    assert_eq!(count(&out, failed), 1, "{out:?}");
+    let key = DedupeKey::of_drop(&two);
+    let told = |d: &Delivery| matches!(d, Delivery::Repaired { key: k, .. } if *k == key);
+    assert_eq!(count(&out, told), 1, "{out:?}");
+}
+
+/// While a catch-up is owed, no older page is asked for.
+#[test]
+fn an_older_page_waits_for_the_new_drops() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, d| {
+            h.edit_unseen(&d.id, "two");
+            h.create_unseen(3);
+            h.server().on_page = Some(Arc::new(|page, _| match page {
+                ApiPage::Newer { .. } => Some(offline()),
+                _ => None,
+            }));
+        },
+        |h, m, d| {
+            poll_during(m, Duration::from_millis(1500));
+            assert_eq!(h.older_pages(), 0);
+            h.server().on_page = None;
+            poll_to(m, holds(&d.id, "two"));
+            assert_eq!(m.sink.store.count(WAVE).unwrap(), 4);
+        },
+    );
+}
+
+/// `LiveSync` on the same store checks more than the manager does before it
+/// forgets a page.
+#[test]
+fn a_page_that_live_sync_keeps_stays() {
+    away(
+        Back::Restarted,
+        1,
+        |_, _| {},
+        |h, m, d| {
+            m.sink.store.add_refresh_point(WAVE, d.serial_no).unwrap();
+            poll_to(m, |m| h.older_pages() == 1 && settled(m));
+            let kept = m.sink.store.refresh_points(WAVE).unwrap();
+            assert_eq!(kept, [d.serial_no]);
+        },
+    );
+}
+
+/// An answer without drops is taken as it is: nothing is deleted, and the
+/// next page finds the edit.
+#[test]
+fn an_empty_older_page_changes_nothing() {
+    away(
+        Back::Reconnected,
+        1,
+        |h, _| h.server().drops.clear(),
+        |h, m, d| {
+            let out = poll_to(m, |m| h.older_pages() == 1 && settled(m));
+            assert_eq!(count(&out, news), 0, "{out:?}");
+            assert!(holds(&d.id, "one")(m));
+            h.server().drops.push(d.clone());
+            h.edit_unseen(&d.id, "two");
+            h.send(0, Inbound::Reconnected);
+            poll_to(m, holds(&d.id, "two"));
+        },
+    );
+}
+
+/// A list gives only the first part of a drop, so a drop with more is left as
+/// it is.
+#[test]
+fn an_older_page_does_not_cut_a_drop_short() {
+    for edit in [false, true] {
+        let h = LegacyHarness::new();
+        let mut store = client_core::store::Store::open_in_memory().unwrap();
+        let mut m = opened(&h, 1, &mut store);
+        let (long, d) = (h.create_long(), h.server().create("one"));
+        poll_to(&mut m, |m| m.sink.store.count(WAVE).unwrap() == 2);
+        if edit {
+            h.edit_unseen(&long.id, "two");
+        }
+        h.edit_unseen(&d.id, "two");
+        h.send(0, Inbound::Reconnected);
+        let mut out = poll_to(&mut m, |m| h.older_pages() > 0 && settled(m));
+        out.extend(poll_during(&mut m, Duration::from_millis(500)));
+        assert!(holds(&long.id, "one\nend")(&m), "{edit}");
+        assert!(holds(&d.id, "two")(&m), "{edit}");
+        assert_eq!(count(&out, news), 1, "{edit} {out:?}");
+        assert_eq!(h.older_pages(), 1, "{edit}");
+    }
 }
