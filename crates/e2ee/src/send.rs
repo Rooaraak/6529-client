@@ -258,6 +258,7 @@ impl Engine {
         created_at: i64,
     ) -> Result<()> {
         let item = rt.outbox.remove(id);
+        rt.outbox_done.insert(id.to_string());
         rt.record.sent_seqs.push(seq);
         if let Some(i) = item.as_ref().filter(|i| i.payload.t() != "msg") {
             rt.record.sent_changes.insert(seq, i.payload.clone());
@@ -277,7 +278,6 @@ impl Engine {
         self.checkpoint(
             &mut [&mut *rt],
             Extra {
-                delete_outbox: vec![id.to_string()],
                 skip_wasm: true,
                 ..Extra::default()
             },
@@ -286,6 +286,7 @@ impl Engine {
 
     fn drop_item(&mut self, rt: &mut GroupRuntime, id: &str, code: Option<String>) -> Result<()> {
         let item = rt.outbox.remove(id);
+        rt.outbox_done.insert(id.to_string());
         if let Some(i) = item.as_ref().filter(|i| i.payload.t() != "msg") {
             let own = self.own_key()?;
             self.load_message(rt, i.payload.target())?;
@@ -303,7 +304,6 @@ impl Engine {
         self.checkpoint(
             &mut [&mut *rt],
             Extra {
-                delete_outbox: vec![id.to_string()],
                 skip_wasm: true,
                 ..Extra::default()
             },

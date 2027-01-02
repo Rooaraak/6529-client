@@ -563,4 +563,12 @@ impl Groups {
             .seq;
         group.pruned.insert(seq);
     }
+
+    pub fn message_count(&self, g: &str) -> usize {
+        self.groups[g]
+            .items
+            .iter()
+            .filter(|i| i.kind_of == LogItemType::Message)
+            .count()
+    }
 }

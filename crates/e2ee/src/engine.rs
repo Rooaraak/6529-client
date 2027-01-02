@@ -102,7 +102,8 @@ pub struct GroupRuntime {
     pub dirty: BTreeSet<String>,
     pub deleted: BTreeSet<String>,
     pub outbox: BTreeMap<String, StoredOutboxItem>,
-    /// Outbox items the log showed sent (deleted at the next checkpoint).
+    /// Outbox items sent or refused, deleted at the next checkpoint that
+    /// succeeds.
     pub outbox_done: BTreeSet<String>,
     pub stall_since: Option<i64>,
     /// When sending started failing, kept across flushes, commit passes and
@@ -138,7 +139,6 @@ impl GroupRuntime {
 pub struct Extra {
     pub device: bool,
     pub outbox: Vec<StoredOutboxItem>,
-    pub delete_outbox: Vec<String>,
     pub delete_groups: Vec<String>,
     /// Nothing MLS-related changed: skip exporting the device state.
     pub skip_wasm: bool,
@@ -430,7 +430,6 @@ impl Engine {
             },
             wasm_state: state.clone(),
             outbox: extra.outbox,
-            delete_outbox: extra.delete_outbox,
             delete_groups: extra.delete_groups,
             ..Batch::default()
         };

@@ -847,3 +847,62 @@ fn a_backup_does_not_carry_an_unaccepted_edit() {
 fn a_backup_does_not_carry_an_unaccepted_delete() {
     backup_during(true);
 }
+
+/// The write right after the service's answer fails. The next one clears the
+/// queued copy, so a restart does not send the change again.
+#[test]
+fn a_failed_outbox_cleanup_sends_nothing_twice() {
+    for (what, refused) in [
+        ("message", false),
+        ("message", true),
+        ("edit", false),
+        ("edit", true),
+    ] {
+        let case = format!("{what}, refused {refused}");
+        let mut s = scene();
+        let sent = |s: &Scene| s.w.ds.state.lock().unwrap().groups.message_count(&s.g);
+        let before = sent(&s);
+        let db = rusqlite::Connection::open(&s.a1.path).unwrap();
+        let queued = || -> i64 {
+            db.query_row("SELECT count(*) FROM outbox", [], |r| r.get(0))
+                .unwrap()
+        };
+        db.execute_batch(
+            "CREATE TRIGGER t BEFORE DELETE ON outbox BEGIN SELECT RAISE(ABORT, 'full'); END;",
+        )
+        .unwrap();
+        if refused {
+            refuse_next(&s.w);
+        }
+        let result = match what {
+            "message" => s.a1.engine.send(&s.g, "hello", &[], None).map(drop),
+            _ => s.a1.engine.edit(&s.g, &s.id, "older, from a1").map(drop),
+        };
+        assert!(result.is_err(), "{case}: the write fault was not hit");
+        db.execute_batch("DROP TRIGGER t;").unwrap();
+        let accepted = usize::from(!refused);
+        assert_eq!((sent(&s), queued()), (before + accepted, 1), "{case}");
+
+        // A newer edit follows from a2. Reading it makes a1 write again.
+        s.a2.engine.sync().unwrap();
+        s.a2.engine.edit(&s.g, &s.id, "newer, from a2").unwrap();
+        s.a1.engine.sync().unwrap();
+        assert_eq!(queued(), 0, "{case}");
+
+        drop(s.a1);
+        s.a1 = s.w.device(&s.alice, "a1", &s.keys);
+        let id = s.id.clone();
+        agree(&mut s, &id);
+        assert_eq!(sent(&s), before + accepted + 1, "{case}: sent again");
+        assert_eq!(message(&s.b.engine, &s.g, &id).text, "newer, from a2");
+        let own = s.a1.engine.messages(&s.g);
+        let hello: Vec<bool> = own
+            .iter()
+            .filter(|m| m.text == "hello")
+            .map(|m| m.pending)
+            .collect();
+        let shown = if what == "message" { accepted } else { 0 };
+        assert_eq!(hello, vec![false; shown], "{case}");
+        nothing_left(s);
+    }
+}
